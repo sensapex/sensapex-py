@@ -127,6 +127,12 @@ Thanks to the following for contributions:
 
 ### Changelog
 
+#### 1.504.4
+* Fix `UMP.call()` retry argument handling
+* Retry moves after stepping stalled axes
+* Support configurable limits on manipulators and improve error reporting
+* Keep the bundled SDK at v1.504.3
+
 #### 1.504.3
 * `fail_threshold` option distinct from `retry_threshold` for managing move retries and failures
 * 4-axis support in accuracy test

@@ -136,7 +136,7 @@ def _default_device_limits(dev_id, n_axes=None):
 
     uMp manipulators (id 1–19) have a documented 20 mm travel range per axis.
     uMs stages (id 20–29) vary by model (25 mm, 50 mm, …) so no default is
-    assumed — configure limits explicitly in ACQ4.
+    assumed — pass limits explicitly (see SensapexDevice.set_limits).
     Other device types (pressure controllers, etc.) are not positional.
     """
     if dev_id < 20:

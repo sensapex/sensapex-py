@@ -3,3 +3,6 @@ dist/
 *.egg-info
 *.pyc
 libum.so
+sensapex/um.dll
+sensapex/libum.dylib
+sensapex/umpcli.exe

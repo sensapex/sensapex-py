@@ -6,29 +6,43 @@ import os
 from io import BytesIO
 import platform
 from pathlib import Path
-from typing import Iterable, List
+from typing import Iterable, List, NamedTuple, Optional
 from urllib.parse import urlparse
 from zipfile import ZipFile
 import urllib.request
 
 
-if platform.system() == "Windows":
-    UMSDK_URL = "https://github.com/sensapex/umsdk/releases/download/v1.504/umsdk_Windows_X64_gcc_v1.504.3_Release.zip"
-    UMSDK_MEMBERS = ["bin/um.dll"]
-elif platform.system() == "Darwin" and platform.machine() == "arm64":
-    UMSDK_URL = "https://github.com/sensapex/umsdk/releases/download/v1.504/umsdk_macOS_ARM64_gcc_v1.504.3_Release.zip"
-    UMSDK_MEMBERS = ["bin/shared/libum.dylib"]
-elif platform.system() == "Linux" and platform.machine() == "x86_64":
-    UMSDK_URL = "https://github.com/sensapex/umsdk/releases/download/v1.504/umsdk_Linux_X64_gcc_v1.504.3_Release.zip"
-    UMSDK_MEMBERS = ["bin/shared/libum.so"]
-else:
-    UMSDK_URL = None  # Unsupported platform
+class PlatformBinaries(NamedTuple):
+    umsdk_url: str
+    umsdk_member: str
+    lib_filename: str
+    include_umpcli: bool
+
+
+_UMSDK_BASE = "https://github.com/sensapex/umsdk/releases/download/v1.504/"
+
+# Keyed by wheel platform tag. Each wheel carries exactly one platform's library, so it must be
+# tagged for that platform; otherwise pip installs a wheel built on one OS onto another.
+PLATFORMS = {
+    "win_amd64": PlatformBinaries(
+        _UMSDK_BASE + "umsdk_Windows_X64_gcc_v1.504.3_Release.zip", "bin/um.dll", "um.dll", True
+    ),
+    "macosx_11_0_arm64": PlatformBinaries(
+        _UMSDK_BASE + "umsdk_macOS_ARM64_gcc_v1.504.3_Release.zip", "bin/shared/libum.dylib", "libum.dylib", False
+    ),
+    # libum.so needs at most GLIBC_2.15
+    "manylinux2014_x86_64": PlatformBinaries(
+        _UMSDK_BASE + "umsdk_Linux_X64_gcc_v1.504.3_Release.zip", "bin/shared/libum.so", "libum.so", False
+    ),
+}
 
 UMSDK_ENV = "SENSAPEX_UMSDK_ARCHIVE"
 
 UMPCLI_URL = "http://dist.sensapex.com/misc/umpcli/umpcli-0_957-beta.zip"
 UMPCLI_MEMBERS = ["umpcli.exe"]
 UMPCLI_ENV = "SENSAPEX_UMPCLI_ARCHIVE"
+
+BINARY_FILENAMES = {p.lib_filename for p in PLATFORMS.values()} | set(UMPCLI_MEMBERS)
 
 CACHE_DIR = Path(
     os.environ.get(
@@ -39,30 +53,42 @@ CACHE_DIR = Path(
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-def install_bin(path: Path) -> None:
-    """Install platform-specific libum library (dll/dylib/so) to *path*."""
-    # Check if platform is supported
-    if UMSDK_URL is None:
-        print(f"Warning: Sensapex SDK is not available for {platform.system()} {platform.machine()}")
-        return
+def host_platform_tag() -> Optional[str]:
+    """Return the PLATFORMS key matching the running interpreter, or None if unsupported."""
+    system, machine = platform.system(), platform.machine()
+    if system == "Windows" and machine.lower() in ("amd64", "x86_64"):
+        return "win_amd64"
+    if system == "Darwin" and machine == "arm64":
+        return "macosx_11_0_arm64"
+    if system == "Linux" and machine == "x86_64":
+        return "manylinux2014_x86_64"
+    return None
+
+
+def install_bin(path: Path, plat: Optional[str] = None) -> None:
+    """Install the libum library (and umpcli on Windows) for *plat* into *path*.
+
+    *plat* is a PLATFORMS key and defaults to the host platform. Binaries for other platforms
+    already in *path* are removed so they cannot leak into a wheel tagged for *plat*.
+    """
+    if plat is None:
+        plat = host_platform_tag()
+        if plat is None:
+            print(f"Warning: Sensapex SDK is not available for {platform.system()} {platform.machine()}")
+            return
+    if plat not in PLATFORMS:
+        raise ValueError(f"Unsupported platform {plat!r}; expected one of {sorted(PLATFORMS)}")
+    binaries = PLATFORMS[plat]
 
     path.mkdir(parents=True, exist_ok=True)
+    for name in BINARY_FILENAMES:
+        if (path / name).exists():
+            (path / name).unlink()
 
-    # Download and extract the platform-specific library
-    dll_data = download_from_zip(UMSDK_URL, UMSDK_MEMBERS, env_var=UMSDK_ENV)[0]
+    lib_data = download_from_zip(binaries.umsdk_url, [binaries.umsdk_member], env_var=UMSDK_ENV)[0]
+    (path / binaries.lib_filename).write_bytes(lib_data)
 
-    # Determine the output filename based on platform
-    if platform.system() == "Windows":
-        lib_filename = "um.dll"
-    elif platform.system() == "Darwin":
-        lib_filename = "libum.dylib"
-    else:  # Linux
-        lib_filename = "libum.so"
-
-    (path / lib_filename).write_bytes(dll_data)
-
-    # Only download umpcli on Windows
-    if platform.system() == "Windows":
+    if binaries.include_umpcli:
         umpcli_data = download_from_zip(UMPCLI_URL, UMPCLI_MEMBERS, env_var=UMPCLI_ENV)[0]
         (path / "umpcli.exe").write_bytes(umpcli_data)
 

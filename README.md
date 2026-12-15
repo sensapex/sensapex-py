@@ -10,9 +10,13 @@ functions present therein, as well as a device-based abstraction.
 
 `pip install sensapex`
 
-This library comes packaged
-with [the latest umsdk library](https://github.com/sensapex/umsdk/releases) for windows. All other
+Wheels bundle [the umsdk library](https://github.com/sensapex/umsdk/releases) for Windows x64,
+Linux x86_64 and macOS arm64; installing from source downloads it for the host platform. Other
 versions can be downloaded and/or compiled separately and configured with `UMP.set_library_path`.
+
+To build release wheels, build one per platform: `python -m build --sdist`, then
+`python -m build --wheel -C plat-name=<tag>` for each of `win_amd64`, `manylinux2014_x86_64` and
+`macosx_11_0_arm64`.
 
 ### Usage
 
@@ -126,6 +130,11 @@ Thanks to the following for contributions:
 * Thomas Braun
 
 ### Changelog
+
+#### 1.504.5
+* Publish platform-tagged wheels: 1.504.3 and 1.504.4 shipped a single `py3-none-any` wheel built on
+  Linux, so pip on Windows installed it without `um.dll`
+* Keep native binaries out of the sdist
 
 #### 1.504.4
 * Fix `UMP.call()` retry argument handling

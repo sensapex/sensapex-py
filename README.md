@@ -56,11 +56,13 @@ all of this library's retry and unstick logic bypassed, and reports every move t
 (missed target, stalled or slow axis, timeout, failed drive status, SDK call errors), with a JSON-lines log of every
 move for later analysis. Each test case drives quickly (`--position-speed`) to a random start anywhere in the
 device's travel range, then makes the test move to a random end; positioning and test moves are reported
-separately. The manipulator travels its whole range, so clear anything that could collide. It needs no extra
-dependencies:
+separately. The manipulator travels its whole range, so clear anything that could collide, or fence off an
+obstruction with per-axis limits (`--x-limits MIN MAX`, likewise `--y-limits`, `--z-limits`, `--d-limits`; µm).
+An axis with limits must start inside them. It needs no extra dependencies:
 
 ```bash
 python -m sensapex.endurance_test <device_id> --keep-going --speed-range 50 2000
+python -m sensapex.endurance_test <device_id> --keep-going --z-limits 5000 15000
 ```
 
 #### ACQ4 Integration

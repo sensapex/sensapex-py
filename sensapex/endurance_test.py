@@ -8,7 +8,7 @@ move the library would have papered over (by re-sending the goto, stepping a sta
 retrying a failed SDK call) is reported with its full context and logged to a JSON-lines file;
 positioning and test moves are reported and tallied separately.
 
-    python -m sensapex.endurance_test <device_id> [--keep-going] [--speed-range 50 2000] ...
+    python -m sensapex.endurance_test <device_id> [--keep-going] [--speed-range 50 2000] [--z-limits 5000 15000] ...
 """
 import argparse
 import contextlib
@@ -402,6 +402,10 @@ def parse_args(argv=None):
                    "required for stages)")
     p.add_argument("--margin", type=float, default=100,
                    help="Keep targets this many µm inside the physical range (default 100; ignored with --range)")
+    for axis in AXES:
+        p.add_argument(f"--{axis}-limits", type=float, nargs=2, metavar=("MIN", "MAX"), default=None,
+                       help=f"Keep {axis} targets within MIN..MAX µm, inside the travel range, to avoid an obstruction; "
+                       f"{axis} must start inside these limits")
     p.add_argument("--distance", type=float, default=None,
                    help="Limit each test move to ±distance µm per axis from its start (default: anywhere in range)")
     p.add_argument("--speed", type=float, default=1000, help="Test move speed in µm/s (default 1000)")
@@ -494,6 +498,23 @@ def main(argv=None):
             return 1
         lo = np.array([low for low, _ in limits], dtype=float) + args.margin
         hi = np.array([high for _, high in limits], dtype=float) - args.margin
+    for ax, axis in enumerate(AXES):
+        axis_limits = getattr(args, f"{axis}_limits")
+        if axis_limits is None:
+            continue
+        if ax >= n:
+            print(f"Device {args.device} has {n} axes ({AXES[:n]}); cannot limit {axis}")
+            return 1
+        low, high = sorted(axis_limits)
+        lo[ax], hi[ax] = max(lo[ax], low), min(hi[ax], high)
+        if lo[ax] >= hi[ax]:
+            print(f"--{axis}-limits {low:g} {high:g} leave no room within the travel range")
+            return 1
+        # Each move is a straight line, so it stays inside the limits only if it starts inside them.
+        if ax in axes_idx and not low <= initial[ax] <= high:
+            print(f"{axis} starts at {initial[ax]:.1f} µm, outside --{axis}-limits {low:g} {high:g}; "
+                  f"move it inside the limits first")
+            return 1
     region_edges = [np.linspace(lo[ax], hi[ax], REGIONS + 1)[:-1] for ax in range(n)]
 
     log_path = args.log or f"sensapex-endurance-dev{args.device}-{datetime.now():%Y%m%d-%H%M%S}.jsonl"

@@ -6,3 +6,4 @@ libum.so
 sensapex/um.dll
 sensapex/libum.dylib
 sensapex/umpcli.exe
+sensapex-endurance-*.jsonl

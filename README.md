@@ -143,6 +143,11 @@ Thanks to the following for contributions:
 
 ### Changelog
 
+#### 1.504.6
+* Add `python -m sensapex.endurance_test`, a hardware endurance test that drives raw moves with all
+  retry and unstick logic bypassed and reports every move that would have needed it
+* Keep the bundled SDK at v1.504.3
+
 #### 1.504.5
 * Publish platform-tagged wheels: 1.504.3 and 1.504.4 shipped a single `py3-none-any` wheel built on
   Linux, so pip on Windows installed it without `um.dll`

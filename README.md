@@ -51,6 +51,18 @@ python -m sensapex.accuracy_test <device_id>
 
 Where `<device_id>` should be replaced with the numerical ID of your device, as shown by `python -m sensapex.test`.
 
+To look for move problems over a long run, the endurance test sends bare `um_goto_position_ext` calls with
+all of this library's retry and unstick logic bypassed, and reports every move that would have needed it
+(missed target, stalled or slow axis, timeout, failed drive status, SDK call errors), with a JSON-lines log of every
+move for later analysis. Each test case drives quickly (`--position-speed`) to a random start anywhere in the
+device's travel range, then makes the test move to a random end; positioning and test moves are reported
+separately. The manipulator travels its whole range, so clear anything that could collide. It needs no extra
+dependencies:
+
+```bash
+python -m sensapex.endurance_test <device_id> --keep-going --speed-range 50 2000
+```
+
 #### ACQ4 Integration
 
 Sensapex stages (uMs), manipulators (uMp) and pressure controllers (uMc) are all well integrated into the [ACQ4](http://acq4.org) neurophysiology platform. To access these devices from ACQ4, simply install `sensapex` into your ACQ4 environment and add appropriate configuration. In `default.cfg` add:

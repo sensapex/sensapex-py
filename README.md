@@ -65,6 +65,16 @@ python -m sensapex.endurance_test <device_id> --keep-going --speed-range 50 2000
 python -m sensapex.endurance_test <device_id> --keep-going --z-limits 5000 15000
 ```
 
+The end-of-run report gives, for each feature of a move (axis, direction, speed, distance, the direction, kind and
+speed of the axis's previous move, whether that one had a problem, and where in the range it started and ended),
+the problem rate, the stall rate and the median miss. It then lists hotspots: feature values where one
+axis+direction's problems or stalls are at least 3× as common as in all its moves. To re-analyze an existing log
+with the current report:
+
+```bash
+python -m sensapex.endurance_test --report sensapex-endurance-dev1-20261216-162228.jsonl
+```
+
 #### ACQ4 Integration
 
 Sensapex stages (uMs), manipulators (uMp) and pressure controllers (uMc) are all well integrated into the [ACQ4](http://acq4.org) neurophysiology platform. To access these devices from ACQ4, simply install `sensapex` into your ACQ4 environment and add appropriate configuration. In `default.cfg` add:

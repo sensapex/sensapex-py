@@ -9,6 +9,7 @@ retrying a failed SDK call) is reported with its full context and logged to a JS
 positioning and test moves are reported and tallied separately.
 
     python -m sensapex.endurance_test <device_id> [--keep-going] [--speed-range 50 2000] [--z-limits 5000 15000] ...
+    python -m sensapex.endurance_test --report <log.jsonl>   # re-analyze an existing log
 """
 import argparse
 import contextlib
@@ -16,8 +17,10 @@ import json
 import logging
 import math
 import os
+import re
 import sys
 import time
+from array import array
 from collections import Counter, defaultdict
 from ctypes import byref, c_float, c_int
 from datetime import datetime
@@ -30,7 +33,18 @@ from sensapex.utils import bytes_str
 
 AXES = "xyzd"
 DISTANCE_BINS = (0, 10, 100, 1000, 5000)  # µm
-SPEED_BINS = (0, 100, 500, 2000)  # µm/s
+#: Most bins for move speed in the report: one per whole µm/s when they fit, else log-spaced.
+SPEED_BINS_MAX = 50
+#: Most bins for the speed of an axis's previous move, which is crossed with direction and kind.
+PREVIOUS_SPEED_BINS_MAX = 8
+#: A feature value is reported as a hotspot for an axis+direction when its problem or stall rate is at
+#: least HOTSPOT_RATIO times that axis+direction's overall rate, with at least HOTSPOT_MIN cases and a
+#: binomial tail probability below HOTSPOT_P.
+HOTSPOT_RATIO = 3
+HOTSPOT_MIN = 5
+HOTSPOT_P = 1e-4
+#: Most hotspots printed; all of them go into the log's summary record.
+HOTSPOT_SHOW = 25
 #: An axis must get this much closer to its target (µm) to count as progressing.
 PROGRESS_UM = 1.0
 #: Axis speed is measured from 10% to 90% of its path, only when that should take at least this long (s).
@@ -267,22 +281,92 @@ def find_problems(rec, th):
 def _bin(value, edges):
     for lo, hi in zip(edges[:-1], edges[1:]):
         if value < hi:
-            return f"{lo:g}-{hi:g}"
+            return f"{lo:g}" if hi - lo == 1 and float(lo).is_integer() else f"{lo:g}-{hi:g}"
     return f">={edges[-1]:g}"
 
 
-class Tally:
-    """Problem rates broken down by per-axis move features, to help spot patterns."""
+def speed_edges(lo, hi, max_bins):
+    """Bin edges for speeds *lo*..*hi* µm/s: one bin per whole µm/s if that takes at most *max_bins*,
+    else about *max_bins* log-spaced bins."""
+    lo, hi = max(1, int(lo)), max(1, int(hi))
+    if hi - lo < max_bins:
+        return tuple(range(lo, hi + 2))
+    return tuple(sorted({float(f"{v:.2g}") for v in np.geomspace(lo, hi + 1, max_bins + 1)}))
 
-    def __init__(self, region_edges, last_direction):
-        """*region_edges*: per axis, the lower edge of each region; *last_direction*: per axis,
-        the direction of its previous move, shared between tallies because the axis is."""
+
+def _natural(text):
+    """Sort key that orders the numbers inside *text* numerically."""
+    return [float(t) if i % 2 else t for i, t in enumerate(re.split(r"(\d+(?:\.\d+)?)", text))]
+
+
+def _binom_tail(k, n, p):
+    """P(X >= k) for X ~ Binomial(n, p) with 0 < p < 1 and k > n * p."""
+    log_p, log_q, log_n = math.log(p), math.log1p(-p), math.lgamma(n + 1)
+    total = 0.0
+    for i in range(k, n + 1):
+        term = math.exp(log_n - math.lgamma(i + 1) - math.lgamma(n - i + 1) + i * log_p + (n - i) * log_q)
+        total += term
+        if term < total * 1e-12:  # terms only shrink past the mean
+            break
+    return min(total, 1.0)
+
+
+def _count(k, n):
+    return f"{k:6d} ({100 * k / n:6.2f}%)"
+
+
+#: Per-axis move features, in report order.
+FEATURES = (
+    "axis",
+    "axis+direction",
+    "speed (µm/s)",
+    "distance (µm)",
+    "previous move",
+    "previous result",
+    "start region (µm)",
+    "target region (µm)",
+)
+#: Features whose values are ordered, so adjacent hotspot values merge into one range.
+ORDERED_FEATURES = ("speed (µm/s)", "distance (µm)", "start region (µm)", "target region (µm)")
+
+
+class _Row:
+    """Axis-move counts for one feature value."""
+
+    __slots__ = ("n", "problems", "stalls", "misses")
+
+    def __init__(self):
+        self.n = self.problems = self.stalls = 0
+        self.misses = array("d")  # µm from target when the drive reported done
+
+    def add(self, problem, stall, miss):
+        self.n += 1
+        self.problems += problem
+        self.stalls += stall
+        if miss is not None:
+            self.misses.append(miss)
+
+    def median_miss(self):
+        return float(np.median(self.misses)) if self.misses else math.nan
+
+
+class Tally:
+    """Problem rates broken down by per-axis move features, and the feature values where they cluster."""
+
+    def __init__(self, region_edges, speed_edges, previous_speed_edges, history):
+        """*region_edges*: per axis, the lower edge of each region; *speed_edges*: bins for this tally's
+        speeds; *previous_speed_edges*: bins for the speed of an axis's previous test move; *history*:
+        per axis, the direction, kind, speed and problem of its previous move, shared between tallies
+        because the axis is."""
         self.moves = 0
         self.problem_moves = 0
         self.kinds = Counter()  # kind -> moves showing it
-        self.features = defaultdict(lambda: [0, 0])  # (feature, value) -> [axis-moves, with problems]
+        self.features = defaultdict(_Row)  # (feature, value)
+        self.by_direction = defaultdict(_Row)  # (axis+direction, feature, value), for hotspots
         self._region_edges = region_edges
-        self._last_direction = last_direction
+        self._speed_edges = speed_edges
+        self._previous_speed_edges = previous_speed_edges
+        self._history = history
 
     def add(self, rec):
         """Count *rec* and return its per-axis features (also stored for the log)."""
@@ -294,47 +378,184 @@ class Tally:
         if rec["start"] is None:
             return []
         bad_axes = {p["axis"] for p in problems if p["axis"] is not None}
+        stalled_axes = {p["axis"] for p in problems if p["kind"] == "stall"}
+        done = rec["pos_done"]
         axis_moves = []
         for ax, (start, target) in enumerate(zip(rec["start"], rec["target"])):
             if not np.isfinite(target):
                 continue
             name = AXES[ax]
             direction = "+" if target > start else "-"
-            last = self._last_direction.get(ax)
-            reversed_ = "first" if last is None else ("yes" if last != direction else "no")
-            self._last_direction[ax] = direction
+            speed = rec["speed"][ax]
+            problem, stall = ax in bad_axes, ax in stalled_axes
+            previous = self._history.get(ax)
+            if previous is None:
+                previous_move = previous_result = "first"
+            else:
+                last_direction, last_kind, last_speed, last_problem = previous
+                after = (
+                    f"test {_bin(last_speed, self._previous_speed_edges)}"
+                    if last_kind == "test"
+                    else KIND_LABELS[last_kind]
+                )
+                previous_move = ("same" if last_direction == direction else "reversed") + " after " + after
+                previous_result = "problem" if last_problem else "ok"
+            self._history[ax] = (direction, rec["kind"], speed, problem)
             features = {
                 "axis": name,
                 "axis+direction": name + direction,
-                "direction reversed": reversed_,
+                "speed (µm/s)": _bin(speed, self._speed_edges),
                 "distance (µm)": _bin(abs(target - start), DISTANCE_BINS),
-                "speed (µm/s)": _bin(rec["speed"][ax], SPEED_BINS),
+                "previous move": previous_move,
+                "previous result": previous_result,
                 "start region (µm)": name + " " + _bin(start, self._region_edges[ax]),
                 "target region (µm)": name + " " + _bin(target, self._region_edges[ax]),
             }
-            for item in features.items():
-                row = self.features[item]
-                row[0] += 1
-                row[1] += ax in bad_axes
-            axis_moves.append({**features, "delta": target - start, "problem": ax in bad_axes})
+            miss = None if done is None else abs(target - done[ax])
+            for feature, value in features.items():
+                self.features[feature, value].add(problem, stall, miss)
+                if feature not in ("axis", "axis+direction"):
+                    self.by_direction[name + direction, feature, value].add(problem, stall, miss)
+            axis_moves.append({**features, "delta": target - start, "miss": miss, "problem": problem, "stall": stall})
         return axis_moves
+
+    def _hotspot(self, axis_direction, feature, values, rows):
+        """The hotspot record for adjacent feature *values* (with counts *rows*) together, or None."""
+        base = self.features["axis+direction", axis_direction]
+        n = sum(row.n for row in rows)
+        # a stall is also a problem: report a stall hotspot as such, and not again as a problem one
+        for measure, count, base_count in (
+            ("stall", sum(row.stalls for row in rows), base.stalls),
+            ("problem", sum(row.problems for row in rows), base.problems),
+        ):
+            if count < HOTSPOT_MIN:
+                continue
+            base_rate = base_count / base.n
+            if count / n < HOTSPOT_RATIO * base_rate:
+                continue
+            p = _binom_tail(count, n, base_rate)
+            if p < HOTSPOT_P:
+                return {
+                    "measure": measure,
+                    "axis+direction": axis_direction,
+                    "feature": feature,
+                    "value": values[0] if len(values) == 1 else f"{values[0]} to {values[-1]}",
+                    "count": count,
+                    "n": n,
+                    "base_rate": base_rate,
+                    "p": p,
+                }
+        return None
+
+    def hotspots(self):
+        """Feature values where an axis+direction's stalls or problems cluster, most significant first.
+
+        Adjacent values of an ordered feature that are hotspots for the same measure are merged into one range.
+        """
+        groups = defaultdict(list)  # (axis+direction, feature) -> [(value, row)]
+        for (axis_direction, feature, value), row in self.by_direction.items():
+            groups[axis_direction, feature].append((value, row))
+        found = []
+        for (axis_direction, feature), values in groups.items():
+            values.sort(key=lambda value_row: _natural(value_row[0]))
+            singles = [self._hotspot(axis_direction, feature, [value], [row]) for value, row in values]
+            i = 0
+            while i < len(values):
+                if singles[i] is None:
+                    i += 1
+                    continue
+                j = i + 1
+                if feature in ORDERED_FEATURES:
+                    while j < len(values) and singles[j] is not None and singles[j]["measure"] == singles[i]["measure"]:
+                        j += 1
+                if j - i == 1:
+                    found.append(singles[i])
+                else:
+                    run = values[i:j]
+                    merged = self._hotspot(axis_direction, feature, [v for v, _ in run], [r for _, r in run])
+                    found.extend([merged] if merged else singles[i:j])
+                i = j
+        return sorted(found, key=lambda h: h["p"])
+
+    def _sorted_features(self):
+        return sorted(self.features.items(), key=lambda kv: (FEATURES.index(kv[0][0]), _natural(kv[0][1])))
 
     def summary(self):
         return {
             "moves": self.moves,
             "problem_moves": self.problem_moves,
             "kinds": dict(self.kinds),
-            "features": [[f, v, n, bad] for (f, v), (n, bad) in sorted(self.features.items())],
+            "features": [[f, v, row.n, row.problems, row.stalls, row.median_miss()] for (f, v), row in self._sorted_features()],
+            "hotspots": self.hotspots(),
         }
 
     def format(self):
         lines = [f"moves: {self.moves}, with problems: {self.problem_moves}"]
         lines += [f"  {kind}: {count}" for kind, count in self.kinds.most_common()]
         if self.features:
-            lines.append("axis-moves by feature (problem rate):")
-            for (feature, value), (n, bad) in sorted(self.features.items()):
-                lines.append(f"  {feature:>20} {value:>15}: {n:7d} moves {bad:5d} problems ({100 * bad / n:6.2f}%)")
+            lines.append(f"{'axis-moves by feature:':<51}{'moves':>7} {'problems':>16} {'stalls':>16}  median miss (µm)")
+            for (feature, value), row in self._sorted_features():
+                lines.append(
+                    f"  {feature:>18} {value:>28}: {row.n:7d} {_count(row.problems, row.n)} "
+                    f"{_count(row.stalls, row.n)} {row.median_miss():10.3f}"
+                )
+        hotspots = self.hotspots()
+        if hotspots:
+            lines.append(
+                f"hotspots: feature values where an axis+direction's stalls or problems are at least "
+                f"{HOTSPOT_RATIO:g}x as common as in all its moves (p < {HOTSPOT_P:g}):"
+            )
+            for h in hotspots[:HOTSPOT_SHOW]:
+                lines.append(
+                    f"  {h['measure']:>7} {h['axis+direction']:>2} {h['feature']:>18} {h['value']:>28}: "
+                    f"{h['count']:5d} of {h['n']:5d} ({100 * h['count'] / h['n']:6.2f}%); "
+                    f"all {h['axis+direction']} moves {100 * h['base_rate']:.2f}%"
+                )
+            if len(hotspots) > HOTSPOT_SHOW:
+                lines.append(f"  ... and {len(hotspots) - HOTSPOT_SHOW} more in the log's summary record")
         return "\n".join(lines)
+
+
+def make_tallies(lo, hi, speed, speed_range, position_speed):
+    """Tallies for test and positioning moves within *lo*..*hi*, sharing the axes' move history."""
+    region_edges = [np.linspace(low, high, REGIONS + 1)[:-1] for low, high in zip(lo, hi)]
+    test_lo, test_hi = (speed, speed) if speed_range is None else (min(speed_range), max(speed_range))
+    previous_edges = speed_edges(test_lo, test_hi, PREVIOUS_SPEED_BINS_MAX)
+    history = {}
+    return {
+        "test": Tally(region_edges, speed_edges(test_lo, test_hi, SPEED_BINS_MAX), previous_edges, history),
+        "position": Tally(region_edges, speed_edges(position_speed, position_speed, 1), previous_edges, history),
+    }
+
+
+def format_report(tallies):
+    return "".join(
+        f"\n---- {KIND_LABELS[kind]} moves ----\n{tally.format()}\n" for kind, tally in tallies.items() if tally.moves
+    )
+
+
+def report_from_log(path):
+    """Print the end-of-run report for an existing log, tallied with the current analysis."""
+    with open(path) as f:
+        records = [json.loads(line) for line in f]
+    header = records[0]
+    run_args = header["args"]
+    lo, hi = np.array(header.get("range") or header["box"], dtype=float)  # "box": logs from before full-range runs
+    tallies = make_tallies(lo, hi, run_args["speed"], run_args.get("speed_range"), run_args.get("position_speed", 2000))
+    for rec in records:
+        kind = rec.setdefault("kind", "test")  # logs from before positioning moves have only test moves
+        if rec["type"] != "move" or kind == "return":
+            continue
+        for key in ("start", "target", "speed", "pos_done"):
+            if rec[key] is not None:
+                rec[key] = np.array(rec[key], dtype=float)
+        tallies[kind].add(rec)
+    summary = next((r for r in records if r["type"] == "summary"), {})
+    print(
+        f"{path}: device {header['device']}, firmware {header['firmware']}, started {header['time']}, "
+        f"stopped: {summary.get('stop_reason', 'unknown')}"
+    )
+    print(format_report(tallies))
 
 
 def _fmt_block(rows, n_axes):
@@ -385,18 +606,14 @@ def _jsonable(obj):
     return obj
 
 
-def parse_args(argv=None):
-    p = argparse.ArgumentParser(
-        description="Endurance test: random raw moves with all retry/unstick logic bypassed. Stops at (or with "
-        "--keep-going, reports) every move the library would have retried, unstuck, or hidden."
-    )
+def add_device_args(p):
+    """Arguments for connecting to a device and limiting where it may move."""
     p.add_argument("device", type=int, nargs="?", help="Device ID to test")
     p.add_argument("--library-path", "-l", default=None, help="Folder containing the umsdk library")
     p.add_argument("--address", "-a", type=bytes_str, default=LIBUM_DEF_BCAST_ADDRESS,
                    help=f"Device network broadcast address (default {LIBUM_DEF_BCAST_ADDRESS.decode()})")
     p.add_argument("--group", "-g", default="A", help="Device group letter or number (default A)")
     p.add_argument("--debug", action="store_true", help="Enable Sensapex debug logging and packet capture")
-    p.add_argument("--axes", default=None, help="Axes to move, e.g. xyz (default: all of the device's axes)")
     p.add_argument("--range", type=float, nargs=2, metavar=("MIN", "MAX"), default=None,
                    help="Travel range (µm) for every axis (default: the device's physical range, inset by --margin; "
                    "required for stages)")
@@ -406,19 +623,12 @@ def parse_args(argv=None):
         p.add_argument(f"--{axis}-limits", type=float, nargs=2, metavar=("MIN", "MAX"), default=None,
                        help=f"Keep {axis} targets within MIN..MAX µm, inside the travel range, to avoid an obstruction; "
                        f"{axis} must start inside these limits")
-    p.add_argument("--distance", type=float, default=None,
-                   help="Limit each test move to ±distance µm per axis from its start (default: anywhere in range)")
-    p.add_argument("--speed", type=float, default=1000, help="Test move speed in µm/s (default 1000)")
-    p.add_argument("--speed-range", type=float, nargs=2, metavar=("MIN", "MAX"), default=None,
-                   help="Pick each test move's speed log-uniformly from this range instead of --speed")
-    p.add_argument("--position-speed", type=float, default=2000,
-                   help="Speed in µm/s of the move to each test's random start position (default 2000)")
+
+
+def add_move_args(p):
+    """Arguments for how each raw move is sent, polled and judged."""
     p.add_argument("--acceleration", type=int, default=0, help="Max acceleration (0 = device default)")
     p.add_argument("--mode", type=int, default=1, help="um_goto_position_ext mode (1 = simultaneous, as the library)")
-    p.add_argument("--iter", type=int, default=0, help="Number of test cases (default 0 = until stopped)")
-    p.add_argument("--duration", type=float, default=None, help="Stop after this many minutes")
-    p.add_argument("--keep-going", action="store_true", help="Report problems and continue instead of stopping")
-    p.add_argument("--pause", type=float, default=0, help="Seconds between moves (default 0)")
     p.add_argument("--settle", type=float, default=0.25,
                    help="Seconds to wait after the drive reports done before re-reading the position (default 0.25)")
     p.add_argument("--poll", type=float, default=0.01, help="Status poll interval in seconds (default 0.01)")
@@ -434,14 +644,11 @@ def parse_args(argv=None):
                    help="µm off target that counts as needing a retry (default: the library's)")
     p.add_argument("--fail-threshold", type=float, default=None,
                    help="µm off target that the library calls a failure (default: the library's)")
-    p.add_argument("--seed", type=int, default=None, help="Random seed (default: random, printed and logged)")
-    p.add_argument("--log", default=None, help="JSON-lines log path (default sensapex-endurance-dev<ID>-<time>.jsonl)")
     p.add_argument("--trace-all", action="store_true", help="Log the status/position trace of every move, not just problems")
-    return p.parse_args(argv)
 
 
-def main(argv=None):
-    args = parse_args(argv)
+def connect(args):
+    """Open the SDK as *args* asks; return a RawDevice for args.device, or None after listing the devices."""
     if args.library_path is not None:
         UMP.set_library_path(args.library_path)
     group = args.group
@@ -464,9 +671,96 @@ def main(argv=None):
     print(f"SDK version {ump.sdk_version().decode()}; group {chr(group + ord('A'))}; devices: {devids}")
     if args.device is None or args.device not in devids:
         print("Please specify one of the device IDs above.")
-        return 1
-    raw = RawDevice(ump, args.device)
+        return None
+    return RawDevice(ump, args.device)
+
+
+def thresholds(ump, args):
+    """The library's retry/unstick thresholds, as overridden by *args*."""
+    return argparse.Namespace(
+        retry=ump._retry_threshold if args.retry_threshold is None else args.retry_threshold,
+        fail=ump._fail_threshold if args.fail_threshold is None else args.fail_threshold,
+        stall_distance=MoveRequest.stall_distance,
+        stall_step=MoveRequest.stall_step,
+        busy_grace=args.busy_grace,
+        stall_timeout=args.stall_timeout,
+    )
+
+
+def firmware_version(raw):
+    try:
+        return raw.ump.get_firmware_version(raw.dev_id)
+    except UMError as err:
+        return f"unavailable: {err}"
+
+
+def travel_range(args, raw, initial, axes_idx):
+    """Per-axis (lo, hi) µm that moves must stay within, or None after printing why there is none."""
     n = raw.n_axes
+    if args.range is not None:
+        lo, hi = np.full(n, args.range[0]), np.full(n, args.range[1])
+    else:
+        limits = _default_device_limits(raw.dev_id, n)
+        if limits is None:
+            print(f"No known travel range for device {raw.dev_id}; pass --range MIN MAX")
+            return None
+        lo = np.array([low for low, _ in limits], dtype=float) + args.margin
+        hi = np.array([high for _, high in limits], dtype=float) - args.margin
+    for ax, axis in enumerate(AXES):
+        axis_limits = getattr(args, f"{axis}_limits")
+        if axis_limits is None:
+            continue
+        if ax >= n:
+            print(f"Device {raw.dev_id} has {n} axes ({AXES[:n]}); cannot limit {axis}")
+            return None
+        low, high = sorted(axis_limits)
+        lo[ax], hi[ax] = max(lo[ax], low), min(hi[ax], high)
+        if lo[ax] >= hi[ax]:
+            print(f"--{axis}-limits {low:g} {high:g} leave no room within the travel range")
+            return None
+        # Each move is a straight line, so it stays inside the limits only if it starts inside them.
+        if ax in axes_idx and not low <= initial[ax] <= high:
+            print(f"{axis} starts at {initial[ax]:.1f} µm, outside --{axis}-limits {low:g} {high:g}; "
+                  f"move it inside the limits first")
+            return None
+    return lo, hi
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(
+        description="Endurance test: random raw moves with all retry/unstick logic bypassed. Stops at (or with "
+        "--keep-going, reports) every move the library would have retried, unstuck, or hidden."
+    )
+    p.add_argument("--report", metavar="LOG", default=None,
+                   help="Print the end-of-run report for an existing log, with the current analysis, and exit")
+    add_device_args(p)
+    add_move_args(p)
+    p.add_argument("--axes", default=None, help="Axes to move, e.g. xyz (default: all of the device's axes)")
+    p.add_argument("--distance", type=float, default=None,
+                   help="Limit each test move to ±distance µm per axis from its start (default: anywhere in range)")
+    p.add_argument("--speed", type=float, default=1000, help="Test move speed in µm/s (default 1000)")
+    p.add_argument("--speed-range", type=float, nargs=2, metavar=("MIN", "MAX"), default=None,
+                   help="Pick each test move's speed log-uniformly from this range instead of --speed")
+    p.add_argument("--position-speed", type=float, default=2000,
+                   help="Speed in µm/s of the move to each test's random start position (default 2000)")
+    p.add_argument("--iter", type=int, default=0, help="Number of test cases (default 0 = until stopped)")
+    p.add_argument("--duration", type=float, default=None, help="Stop after this many minutes")
+    p.add_argument("--keep-going", action="store_true", help="Report problems and continue instead of stopping")
+    p.add_argument("--pause", type=float, default=0, help="Seconds between moves (default 0)")
+    p.add_argument("--seed", type=int, default=None, help="Random seed (default: random, printed and logged)")
+    p.add_argument("--log", default=None, help="JSON-lines log path (default sensapex-endurance-dev<ID>-<time>.jsonl)")
+    return p.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    if args.report is not None:
+        report_from_log(args.report)
+        return 0
+    raw = connect(args)
+    if raw is None:
+        return 1
+    ump, n = raw.ump, raw.n_axes
 
     if args.axes is None:
         args.axes = AXES[:n]
@@ -475,49 +769,15 @@ def main(argv=None):
         print(f"Device {args.device} has {n} axes ({AXES[:n]}); cannot move {args.axes}")
         return 1
 
-    th = argparse.Namespace(
-        retry=ump._retry_threshold if args.retry_threshold is None else args.retry_threshold,
-        fail=ump._fail_threshold if args.fail_threshold is None else args.fail_threshold,
-        stall_distance=MoveRequest.stall_distance,
-        stall_step=MoveRequest.stall_step,
-        busy_grace=args.busy_grace,
-        stall_timeout=args.stall_timeout,
-    )
+    th = thresholds(ump, args)
     seed = args.seed if args.seed is not None else int.from_bytes(os.urandom(4), "little")
     rng = np.random.default_rng(seed)
-
-    try:
-        firmware = ump.get_firmware_version(args.device)
-    except UMError as err:
-        firmware = f"unavailable: {err}"
+    firmware = firmware_version(raw)
     initial = raw.read_pos(-1)
-    if args.range is not None:
-        lo, hi = np.full(n, args.range[0]), np.full(n, args.range[1])
-    else:
-        limits = _default_device_limits(args.device, n)
-        if limits is None:
-            print(f"No known travel range for device {args.device}; pass --range MIN MAX")
-            return 1
-        lo = np.array([low for low, _ in limits], dtype=float) + args.margin
-        hi = np.array([high for _, high in limits], dtype=float) - args.margin
-    for ax, axis in enumerate(AXES):
-        axis_limits = getattr(args, f"{axis}_limits")
-        if axis_limits is None:
-            continue
-        if ax >= n:
-            print(f"Device {args.device} has {n} axes ({AXES[:n]}); cannot limit {axis}")
-            return 1
-        low, high = sorted(axis_limits)
-        lo[ax], hi[ax] = max(lo[ax], low), min(hi[ax], high)
-        if lo[ax] >= hi[ax]:
-            print(f"--{axis}-limits {low:g} {high:g} leave no room within the travel range")
-            return 1
-        # Each move is a straight line, so it stays inside the limits only if it starts inside them.
-        if ax in axes_idx and not low <= initial[ax] <= high:
-            print(f"{axis} starts at {initial[ax]:.1f} µm, outside --{axis}-limits {low:g} {high:g}; "
-                  f"move it inside the limits first")
-            return 1
-    region_edges = [np.linspace(lo[ax], hi[ax], REGIONS + 1)[:-1] for ax in range(n)]
+    limits = travel_range(args, raw, initial, axes_idx)
+    if limits is None:
+        return 1
+    lo, hi = limits
 
     log_path = args.log or f"sensapex-endurance-dev{args.device}-{datetime.now():%Y%m%d-%H%M%S}.jsonl"
     log_file = open(log_path, "a")
@@ -547,8 +807,7 @@ def main(argv=None):
     print(f"Retry threshold {th.retry:g} µm, fail threshold {th.fail:g} µm, stall distance {th.stall_distance:g} µm")
     print(f"Logging to {log_path}. Ctrl-C to stop.")
 
-    last_direction = {}
-    tallies = {kind: Tally(region_edges, last_direction) for kind in ("test", "position")}
+    tallies = make_tallies(lo, hi, args.speed, args.speed_range, args.position_speed)
     position_speed4 = np.full(4, float(max(1, int(args.position_speed))))  # speed < 1 crashes the uMp
     t_start = time.perf_counter()
     end_time = None if args.duration is None else t_start + args.duration * 60
@@ -609,9 +868,7 @@ def main(argv=None):
 
     elapsed = time.perf_counter() - t_start
     print(f"\n\n==== stopped: {stop_reason} after {time.strftime('%H:%M:%S', time.gmtime(elapsed))} ====")
-    for kind in ("test", "position"):
-        print(f"\n---- {KIND_LABELS[kind]} moves ----")
-        print(tallies[kind].format())
+    print(format_report(tallies))
     log({
         "type": "summary",
         "stop_reason": stop_reason,

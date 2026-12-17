@@ -396,7 +396,7 @@ def parse_args(argv=None):
                    help=f"Device network broadcast address (default {LIBUM_DEF_BCAST_ADDRESS.decode()})")
     p.add_argument("--group", "-g", default="A", help="Device group letter or number (default A)")
     p.add_argument("--debug", action="store_true", help="Enable Sensapex debug logging and packet capture")
-    p.add_argument("--axes", default="xyz", help="Axes to move (default xyz)")
+    p.add_argument("--axes", default=None, help="Axes to move, e.g. xyz (default: all of the device's axes)")
     p.add_argument("--range", type=float, nargs=2, metavar=("MIN", "MAX"), default=None,
                    help="Travel range (µm) for every axis (default: the device's physical range, inset by --margin; "
                    "required for stages)")
@@ -468,6 +468,8 @@ def main(argv=None):
     raw = RawDevice(ump, args.device)
     n = raw.n_axes
 
+    if args.axes is None:
+        args.axes = AXES[:n]
     axes_idx = [AXES.index(a) for a in args.axes.lower()]
     if any(i >= n for i in axes_idx):
         print(f"Device {args.device} has {n} axes ({AXES[:n]}); cannot move {args.axes}")

@@ -155,6 +155,14 @@ Thanks to the following for contributions:
 
 ### Changelog
 
+#### 1.504.7
+* Endurance test: per-axis limits (`--x-limits` ... `--d-limits`) to fence off obstructions, and all of the
+  device's axes move by default
+* Endurance test report: speed bins scaled to the run, stall rate and median miss for every feature, the
+  axis's previous move as a feature, and hotspots where an axis's problems or stalls cluster
+* Add `python -m sensapex.endurance_test --report LOG` to re-analyze an existing log
+* Keep the bundled SDK at v1.504.3
+
 #### 1.504.6
 * Add `python -m sensapex.endurance_test`, a hardware endurance test that drives raw moves with all
   retry and unstick logic bypassed and reports every move that would have needed it
